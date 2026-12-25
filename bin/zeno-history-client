@@ -1,10 +1,12 @@
 #!/usr/bin/env zsh
 
+# Inside a function, $0 is the function name.
+script_dir=${0:A:h}
+
 main() {
   emulate -L zsh
   setopt no_aliases
 
-  local script_dir=${0:A:h}
   local zeno_root=${ZENO_ROOT:-${script_dir:h}}
 
   path=(${zeno_root}/bin $path)
