@@ -202,6 +202,37 @@ Deno.test("createServerControl", async (t) => {
     assertEquals(events, ["remove", "remove", "spawn"]);
   });
 
+  await t.step(
+    "an untrusted socket directory is left alone",
+    async () => {
+      const events: string[] = [];
+      const control = createServerControl({
+        getSocketPath: () => "/tmp/zeno.sock",
+        isSocketDirTrusted: () => false,
+        requestPid: () => {
+          throw new Error("untrusted");
+        },
+        ensureSocketDir: () => {},
+        removeSocketFile: () => {
+          events.push("remove");
+        },
+        spawnServer: () => {
+          events.push("spawn");
+        },
+      });
+
+      const startResult = await control.start();
+      assertEquals(startResult.ok, false);
+      if (!startResult.ok) {
+        assertStringIncludes(startResult.error.message, "another user");
+      }
+
+      const stopResult = await control.stop();
+      assertEquals(stopResult.ok, true);
+      assertEquals(events, []);
+    },
+  );
+
   await t.step("start fails when the socket never becomes ready", async () => {
     const control = createServerControl({
       getSocketPath: () => "/tmp/zeno.sock",

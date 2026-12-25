@@ -21,12 +21,28 @@ main() {
     fi
   fi
 
+  # Another user could replace the socket in a directory that they own, or
+  # redirect a symbolic link that they own.
+  zeno_history_client_is_socket_dir_trusted() {
+    emulate -L zsh
+    # With no_case_glob, zsh also lists the parents, which may not be readable.
+    setopt case_glob
+
+    local dir=${ZENO_SOCK:h}
+    local -a entry target
+    entry=( "$dir"(Nu0,u${EUID}) )
+    target=( "$dir"(N-u0,-u${EUID}) )
+    (( $#entry && $#target ))
+  }
+
   zeno_history_client_send() {
     zmodload zsh/net/socket 2>/dev/null || return 1
     local REPLY
     local -i fd
     local -a args
 
+    # fzf runs commands in the reply from the server.
+    [[ -O ${ZENO_SOCK} ]] && zeno_history_client_is_socket_dir_trusted || return 1
     zsocket ${ZENO_SOCK} >/dev/null 2>&1 || return 1
     fd=$REPLY
 
@@ -51,7 +67,13 @@ main() {
     [[ -n ${ZENO_SOCK-} ]] || return 1
 
     if [[ ! -d ${ZENO_SOCK:h} ]]; then
-      mkdir -p -- "${ZENO_SOCK:h}" || return 1
+      mkdir -p -m 700 -- "${ZENO_SOCK:h}" || return 1
+    fi
+    zeno_history_client_is_socket_dir_trusted || return 1
+
+    # A server cannot listen on a path that another user has already created.
+    if [[ -e ${ZENO_SOCK} || -h ${ZENO_SOCK} ]] && [[ ! -O ${ZENO_SOCK} ]]; then
+      return 1
     fi
 
     nohup "${ZENO_SERVER_BIN:-${ZENO_ROOT}/bin/zeno-server}" >/dev/null 2>&1 &!

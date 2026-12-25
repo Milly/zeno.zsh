@@ -126,4 +126,138 @@ describe("zeno-history-client", () => {
       }
     });
   }
+
+  type SocketCase = {
+    name: string;
+    // Only root can give a file to another user.
+    user: "any" | "root" | "non-root";
+    listen: boolean;
+    prepare?: (socketPath: string) => Promise<string>;
+    expected: { reply: boolean; started: boolean; dirMode?: number };
+  };
+  const otherUid = 12345;
+  const rejected = { reply: false, started: false };
+  const socketCases: SocketCase[] = [
+    {
+      name: "uses a socket owned by the current user",
+      user: "any",
+      listen: true,
+      expected: { reply: true, started: false },
+    },
+    {
+      name: "creates a private socket directory",
+      user: "any",
+      listen: false,
+      expected: { reply: false, started: true, dirMode: 0o700 },
+    },
+    {
+      name: "does not start a server on a path owned by another user",
+      user: "non-root",
+      listen: false,
+      prepare: () => Promise.resolve("/dev/null"),
+      expected: rejected,
+    },
+    {
+      name: "does not use a socket owned by another user",
+      user: "root",
+      listen: true,
+      prepare: async (socketPath) => {
+        await Deno.chown(socketPath, otherUid, null);
+        return socketPath;
+      },
+      expected: rejected,
+    },
+    {
+      name: "does not use a socket in a directory owned by another user",
+      user: "root",
+      listen: true,
+      prepare: async (socketPath) => {
+        await Deno.chown(path.dirname(socketPath), otherUid, null);
+        return socketPath;
+      },
+      expected: rejected,
+    },
+    {
+      name: "does not use a socket via a symbolic link owned by another user",
+      user: "root",
+      listen: true,
+      prepare: async (socketPath) => {
+        const link = `${path.dirname(socketPath)}-link`;
+        await Deno.symlink(path.dirname(socketPath), link);
+        await new Deno.Command("chown", {
+          args: ["-h", String(otherUid), link],
+        }).output();
+        return path.join(link, path.basename(socketPath));
+      },
+      expected: rejected,
+    },
+  ];
+
+  for (const { name, user, listen, prepare, expected } of socketCases) {
+    it(name, async () => {
+      if (!await hasZsh()) {
+        return;
+      }
+
+      const tempDir = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "zeno-zsh-history-client-" }),
+      );
+      let listener: Deno.Listener | undefined;
+
+      try {
+        const isRoot = (await Deno.stat(tempDir)).uid === 0;
+        if (user !== "any" && isRoot !== (user === "root")) {
+          return;
+        }
+
+        await createStub(path.join(tempDir, "bin", "zeno"), "zeno");
+        const started = path.join(tempDir, "started");
+        const server = path.join(tempDir, "bin", "zeno-server");
+        await Deno.writeTextFile(server, `#!/bin/sh\n: >'${started}'\n`);
+        await Deno.chmod(server, 0o755);
+
+        const socketDir = path.join(tempDir, "run");
+        let socketPath = path.join(socketDir, "zeno.sock");
+        if (listen) {
+          await Deno.mkdir(socketDir);
+          listener = Deno.listen({ transport: "unix", path: socketPath });
+          listener.accept().then(async (conn) => {
+            await conn.read(new Uint8Array(4096));
+            await conn.write(new TextEncoder().encode("reply\n"));
+            conn.close();
+          }).catch(() => {});
+        }
+        socketPath = await prepare?.(socketPath) ?? socketPath;
+
+        const result = await new Deno.Command("env", {
+          args: [
+            "-u",
+            "ZENO_DISABLE_SOCK",
+            `ZENO_ROOT=${tempDir}`,
+            `ZENO_SERVER_BIN=${server}`,
+            `ZENO_SOCK=${socketPath}`,
+            path.join(REPO_ROOT, "bin", "zeno-history-client"),
+            "arg",
+          ],
+          stdin: "null",
+        }).output();
+
+        assertEquals(
+          new TextDecoder().decode(result.stdout),
+          expected.reply ? "reply\n" : `zeno\n${tempDir}\narg\n`,
+        );
+        // The server is started in the background.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const names = [...Deno.readDirSync(tempDir)].map((e) => e.name);
+        assertEquals(names.includes("started"), expected.started);
+        if (expected.dirMode !== undefined) {
+          const { mode } = await Deno.stat(socketDir);
+          assertEquals(mode! & 0o777, expected.dirMode);
+        }
+      } finally {
+        listener?.close();
+        await Deno.remove(tempDir, { recursive: true });
+      }
+    });
+  }
 });
