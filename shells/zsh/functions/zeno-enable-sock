@@ -1,9 +1,34 @@
 #autoload
 
 export ZENO_PID=
+typeset -g ZENO_PID_START_TIME=
 
-: ${ZENO_SOCK_DIR:="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/zeno-${UID}"}
-: ${ZENO_SOCK:="${ZENO_SOCK_DIR}/zeno-${$}.sock"}
+# Generated paths are inherited by child shells. Discard them, so that a child
+# shell does not use, and stop on exit, the server of its parent. Paths set by
+# the user differ from the recorded ones and are kept.
+# The PID does not change on `exec zsh`, so the running server is reused.
+if [[ ${ZENO_GENERATED_SOCK_OWNER-} != "$$" ]]; then
+  if [[ ${ZENO_SOCK-} == "${ZENO_GENERATED_SOCK-}" ]]; then
+    ZENO_SOCK=
+  fi
+  if [[ ${ZENO_SOCK_DIR-} == "${ZENO_GENERATED_SOCK_DIR-}" ]]; then
+    ZENO_SOCK_DIR=
+  fi
+  export ZENO_GENERATED_SOCK_OWNER="$$"
+fi
+
+if [[ -z ${ZENO_SOCK_DIR-} ]]; then
+  ZENO_SOCK_DIR="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/zeno-${UID}"
+  # A socket path is limited to 103 bytes on macOS, and 107 on Linux.
+  if (( ${#${:-${ZENO_SOCK_DIR}/zeno-$$.sock}} > 103 )); then
+    ZENO_SOCK_DIR="/tmp/zeno-${UID}"
+  fi
+  export ZENO_GENERATED_SOCK_DIR="$ZENO_SOCK_DIR"
+fi
+if [[ -z ${ZENO_SOCK-} ]]; then
+  ZENO_SOCK="${ZENO_SOCK_DIR}/zeno-${$}.sock"
+  export ZENO_GENERATED_SOCK="$ZENO_SOCK"
+fi
 export ZENO_SOCK_DIR
 export ZENO_SOCK
 
@@ -38,12 +63,28 @@ function zeno-read-client-response() {
   done
 }
 
+# Another user could replace the socket and the PID file in a directory that
+# they own, or redirect a symbolic link that they own.
+function zeno-is-socket-dir-trusted() {
+  emulate -L zsh
+  # With no_case_glob, zsh also lists the parents, which may not be readable.
+  setopt case_glob
+
+  local dir="${${ZENO_SOCK-}:h}"
+  local -a entry target
+  entry=( "$dir"(Nu0,u${EUID}) )
+  target=( "$dir"(N-u0,-u${EUID}) )
+  [[ -n ${ZENO_SOCK-} ]] && (( $#entry && $#target ))
+}
+
 function zeno-client() {
   local REPLY
   local -i isok fd
   local -a args
   zmodload zsh/net/socket
   zmodload zsh/system
+  # A reply from the server can become the command line, or a PID to kill.
+  [[ -O ${ZENO_SOCK-} ]] && zeno-is-socket-dir-trusted || return 1
   zsocket ${ZENO_SOCK} >/dev/null 2>&1
   isok=$?
   (( isok == 0 )) || return 1
@@ -66,21 +107,119 @@ function zeno-client() {
   exec {fd}>&-
 }
 
-function zeno-reset-socket-state() {
-  if [[ -n $ZENO_PID ]]; then
-    kill "$ZENO_PID" >/dev/null 2>&1
+# Set REPLY to the start time of a process.
+# The value is only compared for equality, to detect a reused PID.
+function zeno-read-process-start-time() {
+  emulate -L zsh
+
+  local pid="$1" process_stat IFS=$' \t\n'
+  local -a fields
+  REPLY=
+
+  if [[ -r /proc/$pid/stat ]]; then
+    { process_stat="$(</proc/$pid/stat)" } 2>/dev/null
+    # The command name in parentheses may contain spaces, so split after it.
+    fields=( ${=process_stat##*\) } )
+    REPLY="${fields[20]-}"
+  else
+    fields=( ${=$(LC_ALL=C TZ=UTC command ps -o lstart= -p "$pid" 2>/dev/null)} )
+    REPLY="${(j: :)fields}"
   fi
 
+  [[ -n $REPLY ]]
+}
+
+# The PID is kept in a file because widgets start the server in a subshell,
+# which cannot update ZENO_PID in the parent shell.
+function zeno-record-server-pid() {
+  emulate -L zsh
+
+  local pid="$1" REPLY
+  local -i fd
+  zeno-is-socket-dir-trusted || return 0
+
+  rm -f "${ZENO_SOCK}.pid"
+  zmodload zsh/system
+  # With excl, a symbolic link or a FIFO left by another user is not opened.
+  if zeno-read-process-start-time "$pid" &&
+    sysopen -w -o creat,excl -m 600 -u fd "${ZENO_SOCK}.pid" 2>/dev/null; then
+    print -r -u "$fd" -- "$pid $REPLY"
+    exec {fd}>&-
+  fi
+}
+
+# Set reply to the recorded PID and start time, or to an empty array.
+function zeno-read-server-record() {
+  emulate -L zsh
+
+  local file="${ZENO_SOCK}.pid" pid start_time IFS=$' \t\n'
+  reply=()
+
+  [[ -f $file && -O $file && ! -h $file ]] || return 0
+  zeno-is-socket-dir-trusted || return 0
+  read -r pid start_time <"$file" || return 0
+  reply=( "$pid" "$start_time" )
+}
+
+# Set REPLY to the PID of the server, or to an empty string if it is unknown.
+# The start time is checked, so the PID is not one reused by another process.
+function zeno-find-server-pid() {
+  emulate -L zsh
+
+  local pid start_time
+  local -a reply
+  zeno-read-server-record
+
+  for pid start_time in "${reply[1]-}" "${reply[2]-}" "$ZENO_PID" "$ZENO_PID_START_TIME"; do
+    if [[ $pid == <1-> ]] && zeno-read-process-start-time "$pid" &&
+      [[ $REPLY == "$start_time" ]]; then
+      REPLY="$pid"
+      return 0
+    fi
+  done
+
+  REPLY=
+  return 1
+}
+
+function zeno-clear-socket-state() {
+  emulate -L zsh
+
   ZENO_PID=
-  rm -f "$ZENO_SOCK"
+  ZENO_PID_START_TIME=
+  # A root shell may have inherited the path of a server run by another user.
+  if zeno-is-socket-dir-trusted; then
+    rm -f "$ZENO_SOCK" "${ZENO_SOCK}.pid"
+  fi
+}
+
+function zeno-reset-socket-state() {
+  emulate -L zsh
+
+  local REPLY
+
+  # SIGKILL stops an unresponsive server at once. It also skips the SIGTERM
+  # handler, which could remove the socket of the next server.
+  if zeno-find-server-pid; then
+    kill -KILL "$REPLY" >/dev/null 2>&1
+  fi
+
+  zeno-clear-socket-state
 }
 
 function zeno-start-server() {
   local server_bin
   local -i i
-  if [[ ! -d ${ZENO_SOCK:h} ]]; then
-    mkdir -p "${ZENO_SOCK:h}"
+  if [[ -z ${ZENO_SOCK-} ]]; then
+    print -u2 -- "zeno: ZENO_SOCK is empty"
+    return 1
   fi
+
+  if [[ ! -d ${ZENO_SOCK:h} ]]; then
+    mkdir -p -m 700 "${ZENO_SOCK:h}" || return 1
+  fi
+  # zeno-enable-sock prints a warning. Widgets call this function repeatedly.
+  zeno-is-socket-dir-trusted || return 1
 
   if [[ -e $ZENO_SOCK ]]; then
     rm -f "$ZENO_SOCK"
@@ -88,6 +227,7 @@ function zeno-start-server() {
 
   server_bin="${ZENO_SERVER_BIN:-${ZENO_ROOT}/bin/zeno-server}"
   nohup "${server_bin}" >/dev/null 2>&1 &!
+  zeno-record-server-pid "$!"
 
   for i in {1..50}; do
     if [[ -S $ZENO_SOCK ]]; then
@@ -107,10 +247,21 @@ function zeno-restart-server() {
 }
 
 function zeno-stop-server() {
-  local pid
+  emulate -L zsh
+
+  local pid REPLY
   local -i i
+
+  # The recorded PID may be that of a ZENO_SERVER_BIN that runs the server as a
+  # child. zeno-set-pid asks the server, unless ZENO_PID is already known.
+  zeno-find-server-pid || ZENO_PID=
   zeno-set-pid
-  pid="$ZENO_PID"
+  if zeno-find-server-pid; then
+    pid="$REPLY"
+  else
+    # The server has just reported this PID, but its start time is unknown.
+    pid="$ZENO_PID"
+  fi
 
   if [[ -n $pid ]]; then
     kill "$pid" >/dev/null 2>&1
@@ -125,8 +276,7 @@ function zeno-stop-server() {
     fi
   fi
 
-  ZENO_PID=
-  rm -f "$ZENO_SOCK"
+  zeno-clear-socket-state
 }
 
 function zeno-onchpwd() {
@@ -134,8 +284,29 @@ function zeno-onchpwd() {
 }
 
 function zeno-set-pid() {
+  emulate -L zsh
+
+  local recorded_pid REPLY
+  local -a reply
+  zeno-read-server-record
+  recorded_pid="${reply[1]-}"
+
+  # A subshell may have restarted the server.
+  if [[ -n $recorded_pid && $recorded_pid != "$ZENO_PID" ]]; then
+    ZENO_PID=
+  fi
+
   if [[ -z $ZENO_PID && -S $ZENO_SOCK ]]; then
     export ZENO_PID=$(zeno-client "--zeno-mode=pid")
+    if [[ -n $ZENO_PID ]] && zeno-read-process-start-time "$ZENO_PID"; then
+      ZENO_PID_START_TIME="$REPLY"
+    fi
+
+    # The recorded PID differs if ZENO_SERVER_BIN runs the server as a child,
+    # or if the server was started by zeno-history-client.
+    if [[ -n $ZENO_PID && $ZENO_PID != "$recorded_pid" ]]; then
+      zeno-record-server-pid "$ZENO_PID"
+    fi
   fi
 }
 
@@ -146,6 +317,12 @@ add-zsh-hook -d zshexit zeno-stop-server 2>/dev/null
 add-zsh-hook precmd zeno-set-pid
 add-zsh-hook chpwd zeno-onchpwd
 add-zsh-hook zshexit zeno-stop-server
+
+if [[ -d ${ZENO_SOCK:h} && -z ${ZENO_SOCK_DIR_WARNED-} ]] &&
+  ! zeno-is-socket-dir-trusted; then
+  print -u2 -- "zeno: socket server is not used, because another user owns ${ZENO_SOCK:h}"
+  typeset -g ZENO_SOCK_DIR_WARNED=1
+fi
 
 typeset -g ZENO_SOCK_HOOK_INITIALIZED=1
 
