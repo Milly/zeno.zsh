@@ -62,4 +62,68 @@ describe("zeno-history-client", () => {
       }
     });
   }
+
+  for (const hasSocketPath of [false, true]) {
+    const name = hasSocketPath
+      ? "starts a server when the caller sets ZENO_SOCK"
+      : "does not start a server without ZENO_SOCK";
+
+    it(name, async () => {
+      if (!await hasZsh()) {
+        return;
+      }
+
+      const tempDir = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "zeno-zsh-history-client-" }),
+      );
+
+      try {
+        const bin = path.join(tempDir, "bin");
+        await createStub(path.join(bin, "zeno"), "zeno");
+        const server = path.join(bin, "zeno-server");
+        await Deno.writeTextFile(
+          server,
+          `#!/bin/sh\n: >'${path.join(tempDir, "started")}'\n`,
+        );
+        await Deno.chmod(server, 0o755);
+        const client = path.join(bin, "zeno-history-client");
+        await Deno.copyFile(
+          path.join(REPO_ROOT, "bin", "zeno-history-client"),
+          client,
+        );
+
+        const result = await new Deno.Command("env", {
+          args: [
+            ...[
+              "ZENO_ROOT",
+              "ZENO_SOCK",
+              "ZENO_SOCK_DIR",
+              "ZENO_SERVER_BIN",
+              "ZENO_DISABLE_SOCK",
+            ].flatMap((key) => ["-u", key]),
+            `XDG_RUNTIME_DIR=${tempDir}`,
+            ...(hasSocketPath
+              ? [`ZENO_SOCK=${path.join(tempDir, "zeno.sock")}`]
+              : []),
+            client,
+            "arg",
+          ],
+          stdin: "null",
+        }).output();
+
+        // The server is started in the background.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        const names = [...Deno.readDirSync(tempDir)].map((e) => e.name).sort();
+
+        assertEquals(names, hasSocketPath ? ["bin", "started"] : ["bin"]);
+        assertEquals(
+          new TextDecoder().decode(result.stdout),
+          `zeno\n${tempDir}\narg\n`,
+        );
+        assertEquals(result.code, 0);
+      } finally {
+        await Deno.remove(tempDir, { recursive: true });
+      }
+    });
+  }
 });

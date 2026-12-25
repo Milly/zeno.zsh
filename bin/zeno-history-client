@@ -68,10 +68,8 @@ main() {
     return 1
   }
 
-  if [[ -z ${ZENO_DISABLE_SOCK-} ]]; then
-    : ${ZENO_SOCK_DIR:="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/zeno-${UID}"}
-    : ${ZENO_SOCK:="${ZENO_SOCK_DIR}/zeno-${PPID}.sock"}
-    typeset -gx ZENO_SOCK_DIR
+  # Without a socket path from the caller, nothing would stop a started server.
+  if [[ -z ${ZENO_DISABLE_SOCK-} && -n ${ZENO_SOCK-} ]]; then
     typeset -gx ZENO_SOCK
 
     if zeno_history_client_send "$@"; then
