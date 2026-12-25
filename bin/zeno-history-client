@@ -1,10 +1,12 @@
 #!/usr/bin/env zsh
 
+# Inside a function, $0 is the function name.
+script_dir=${0:A:h}
+
 main() {
   emulate -L zsh
   setopt no_aliases
 
-  local script_dir=${0:A:h}
   local zeno_root=${ZENO_ROOT:-${script_dir:h}}
 
   path=(${zeno_root}/bin $path)
@@ -66,10 +68,8 @@ main() {
     return 1
   }
 
-  if [[ -z ${ZENO_DISABLE_SOCK-} ]]; then
-    : ${ZENO_SOCK_DIR:="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/zeno-${UID}"}
-    : ${ZENO_SOCK:="${ZENO_SOCK_DIR}/zeno-${PPID}.sock"}
-    typeset -gx ZENO_SOCK_DIR
+  # Without a socket path from the caller, nothing would stop a started server.
+  if [[ -z ${ZENO_DISABLE_SOCK-} && -n ${ZENO_SOCK-} ]]; then
     typeset -gx ZENO_SOCK
 
     if zeno_history_client_send "$@"; then
