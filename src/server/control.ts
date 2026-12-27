@@ -1,5 +1,6 @@
 import { getEnv } from "../config/env.ts";
 import { path } from "../deps.ts";
+import { isSocketDirTrusted, isSocketTrusted } from "./socket-trust.ts";
 
 export type ServerState = "running" | "stopped";
 
@@ -27,6 +28,7 @@ type Awaitable<T> = T | Promise<T>;
 
 export type ServerControlDeps = {
   getSocketPath?: () => string | undefined;
+  isSocketDirTrusted?: (socketPath: string) => Awaitable<boolean>;
   requestPid?: (socketPath: string) => Awaitable<number>;
   spawnServer?: () => Awaitable<void>;
   ensureSocketDir?: (socketPath: string) => Awaitable<void>;
@@ -48,6 +50,11 @@ const DEFAULT_STOP_POLL_INTERVAL_MS = 50;
 const getSocketPathFromEnv = (): string | undefined => getEnv().SOCK;
 
 const requestPidFromSocket = async (socketPath: string): Promise<number> => {
+  // The process with the PID in the reply can be killed.
+  if (!await isSocketTrusted(socketPath)) {
+    throw new Error(`socket is not owned by the current user: ${socketPath}`);
+  }
+
   const conn = await Deno.connect({ transport: "unix", path: socketPath });
   try {
     const payload = new TextEncoder().encode(
@@ -125,7 +132,10 @@ const removeSocketFile = async (socketPath: string): Promise<void> => {
 };
 
 const ensureSocketDir = async (socketPath: string): Promise<void> => {
-  await Deno.mkdir(path.dirname(socketPath), { recursive: true });
+  await Deno.mkdir(path.dirname(socketPath), {
+    recursive: true,
+    mode: 0o700,
+  });
 };
 
 const killProcess = (pid: number, signal: Deno.Signal): void => {
@@ -161,6 +171,7 @@ const toFailure = <T>(message: string): ServerControlResult<T> => ({
 
 export const createServerControl = (deps: ServerControlDeps = {}) => {
   const getSocketPath = deps.getSocketPath ?? getSocketPathFromEnv;
+  const checkSocketDir = deps.isSocketDirTrusted ?? isSocketDirTrusted;
   const requestPid = deps.requestPid ?? requestPidFromSocket;
   const spawnServer = deps.spawnServer ?? spawnServerProcess;
   const ensureSocketDirectory = deps.ensureSocketDir ?? ensureSocketDir;
@@ -225,8 +236,15 @@ export const createServerControl = (deps: ServerControlDeps = {}) => {
         };
       }
 
-      await removeSocket(socketPath);
       await ensureSocketDirectory(socketPath);
+      if (!await checkSocketDir(socketPath)) {
+        return toFailure(
+          `socket directory is owned by another user: ${
+            path.dirname(socketPath)
+          }`,
+        );
+      }
+      await removeSocket(socketPath);
       await spawnServer();
 
       for (let attempt = 0; attempt < pollAttempts; attempt++) {
@@ -249,7 +267,7 @@ export const createServerControl = (deps: ServerControlDeps = {}) => {
       const socketPath = getSocketPath();
       const pid = await requestPidSafely(socketPath);
       if (pid === undefined) {
-        if (socketPath) {
+        if (socketPath && await checkSocketDir(socketPath)) {
           await removeSocket(socketPath);
         }
         return {
