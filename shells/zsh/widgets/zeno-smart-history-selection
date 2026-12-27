@@ -3,7 +3,16 @@
 emulate -L zsh
 setopt typesetsilent
 
-local zeno_root=${ZENO_ROOT:-$PWD}
+local zeno_root=${ZENO_ROOT-}
+if [[ -z $zeno_root ]]; then
+  # %x is the path of this file, which is in shells/zsh/widgets under the root.
+  zeno_root=${${(%):-%x}:A:h:h:h:h}
+  if [[ ! -x $zeno_root/shells/zsh/scripts/zeno-smart-history-scope.sh ]]; then
+    zle -M "zeno-smart-history-selection: ZENO_ROOT is not set; source zeno-bootstrap.zsh first"
+    return 1
+  fi
+fi
+
 local zeno_functions_dir=${zeno_root}/shells/zsh/functions
 if (( ${path[(I)$zeno_root/bin]} == 0 )); then
   path=("$zeno_root/bin" $path)
