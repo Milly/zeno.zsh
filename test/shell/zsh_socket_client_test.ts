@@ -1239,6 +1239,24 @@ describe("zsh socket client behavior", () => {
     );
   });
 
+  it("does not use a file in place of the socket directory", async () => {
+    if (!await hasZsh()) {
+      return;
+    }
+
+    const { tempDir, parsed } = await generateSocketDir([
+      'mkdir -m 700 "$DIR/run" "$DIR/tmp"',
+      ': >"$DIR/run/zeno-$UID"',
+      'chmod 700 "$DIR/run/zeno-$UID"',
+      'export XDG_RUNTIME_DIR="$DIR/run" TMPDIR="$DIR/tmp"',
+    ]);
+
+    assertEquals(
+      parsed.SOCK_DIR,
+      path.join(tempDir, "tmp", `zeno-${parsed.UID}`),
+    );
+  });
+
   it("uses its own socket directory in a runtime directory that it cannot write to", async () => {
     if (!await hasZsh()) {
       return;
@@ -1299,6 +1317,32 @@ describe("zsh socket client behavior", () => {
     assertEquals(parsed, { AFTER_SUBSHELL: "alive", AFTER_EXIT: "no" });
   });
 
+  it("keeps the server when a zpty exits", async () => {
+    if (!await hasZsh()) {
+      return;
+    }
+
+    const parsed = await runInTempDir([
+      "unfunction add-zsh-hook",
+      "autoload -Uz add-zsh-hook",
+      "zeno-enable-sock",
+      "zeno-start-server",
+      "pid=$ZENO_PID",
+      "zmodload zsh/zpty",
+      "zpty worker 'exit 0'",
+      // Wait for the exit, for up to 10 seconds.
+      "for i in {1..200}; do",
+      "  zpty -t worker 2>/dev/null || break",
+      "  sleep 0.05",
+      "done",
+      'zeno-test-print-kv "EXITED" "$(( i < 200 ))"',
+      'zeno-test-print-kv "ALIVE" "$(check-alive "$pid")"',
+      "zeno-stop-server",
+    ]);
+
+    assertEquals(parsed, { EXITED: "1", ALIVE: "yes" });
+  });
+
   // Runs the history picker with a stub of fzf, and collects its commands.
   const runHistoryPicker = async (setup: string[]) =>
     await runInTempDir([
@@ -1323,7 +1367,7 @@ describe("zsh socket client behavior", () => {
       'args="$(<"$DIR/args")"',
       // fzf-tmux runs the commands with the environment of the tmux server.
       "typeset -a calls=(${(M)${(f)args}:#*(zeno-history-client|smart-history-(scope|delete))*})",
-      'typeset -a passed=(${(M)calls:#*"env ZENO_SOCK=$ZENO_SOCK "*})',
+      'typeset -a passed=(${(M)calls:#*"env -u ZENO_DISABLE_SOCK ZENO_SOCK=$ZENO_SOCK "*})',
       'typeset -a disabled=(${(M)calls:#*"env ZENO_DISABLE_SOCK=1 "*})',
       'zeno-test-print-kv "CALLS" "$#calls"',
       'zeno-test-print-kv "PASSED" "$#passed"',
@@ -1338,6 +1382,67 @@ describe("zsh socket client behavior", () => {
     }
 
     assertEquals(await runHistoryPicker([]), {
+      CALLS: "4",
+      PASSED: "4",
+      DISABLED: "0",
+      SERVER: "running",
+    });
+  });
+
+  it("history picker waits for a server that is still starting", async () => {
+    if (!await hasZsh()) {
+      return;
+    }
+
+    const parsed = await runHistoryPicker([
+      ...createServerBin(
+        // Fail if the picker replaces the first server.
+        '[ ! -e "$ZENO_SOCK.started" ] || exit 1',
+        ': >"$ZENO_SOCK.started"',
+        // Wait for the first start to time out, for up to 10 seconds.
+        "i=0",
+        'while [ ! -e "$ZENO_SOCK.go" ] && [ $i -lt 200 ]; do',
+        "  sleep 0.05; i=$((i + 1))",
+        "done",
+        "sleep 1",
+        'exec "$ZENO_ROOT/bin/zeno-server"',
+      ),
+      // Shorten the wait for the socket.
+      "function sleep() { command sleep 0.01; }",
+      "zeno-start-server 2>/dev/null",
+      "unfunction sleep",
+      ': >"$ZENO_SOCK.go"',
+    ]);
+
+    assertEquals(parsed, {
+      CALLS: "4",
+      PASSED: "4",
+      DISABLED: "0",
+      SERVER: "running",
+    });
+  });
+
+  it("history picker keeps a busy server", async () => {
+    if (!await hasZsh()) {
+      return;
+    }
+
+    const parsed = await runHistoryPicker([
+      ...createServerBin(
+        // Fail if the picker replaces the first server.
+        '[ ! -e "$ZENO_SOCK.started" ] || exit 1',
+        ': >"$ZENO_SOCK.started"',
+        'exec "$ZENO_ROOT/bin/zeno-server"',
+      ),
+      "zeno-start-server",
+      "ZENO_CLIENT_TIMEOUT_SECONDS=1",
+      'kill -STOP "$ZENO_PID"',
+      // Resume the server when fzf opens.
+      'fzf=("${(@f)$(<"$DIR/fzf")}")',
+      'print -rl -- "$fzf[1]" "kill -CONT $ZENO_PID" "$fzf[2]" >"$DIR/fzf"',
+    ]);
+
+    assertEquals(parsed, {
       CALLS: "4",
       PASSED: "4",
       DISABLED: "0",
